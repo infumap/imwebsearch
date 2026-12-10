@@ -303,6 +303,18 @@ pub fn page_chunk_json(page: &FetchedPage, chunk: &pages::Chunk) -> InfuResult<S
   .map_err(|error| format!("Could not serialize fetched page: {error}").into())
 }
 
+/// The MIME type of a page's text: HTML and PDF are converted to Markdown, and other text keeps the type it was
+/// served with.
+pub fn text_mime_type(page: &FetchedPage) -> String {
+  if page.via != "text" {
+    return "text/markdown".to_owned();
+  }
+  match page.content_type.split(';').next().map(|mime| mime.trim().to_ascii_lowercase()) {
+    Some(mime) if !mime.is_empty() => mime,
+    _ => "text/plain".to_owned(),
+  }
+}
+
 /// Process-local number tagging one fetch's log lines, like `[search N]`.
 pub fn next_fetch_id() -> u64 {
   NEXT_FETCH_ID.fetch_add(1, Ordering::Relaxed)

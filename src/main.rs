@@ -5,6 +5,7 @@
 mod allocation;
 mod budget;
 mod config;
+mod download;
 mod duration;
 mod error;
 mod fetch;
@@ -287,6 +288,7 @@ async fn run_server(settings: &'static config::file::FileConfig) {
   info!("Combined MCP endpoint: http://{addr}/mcp");
   info!("Web search MCP endpoint: http://{addr}/mcp/search");
   info!("Web fetch MCP endpoint: http://{addr}/mcp/fetch");
+  info!("Download endpoint (POST): http://{addr}/download");
   info!("Provider status: http://{addr}/web/status (page), http://{addr}/status (JSON)");
   if settings.browser_relay.token.is_empty() {
     info!("Browser relay disabled; set browser_relay.token to enable it.");
@@ -325,6 +327,8 @@ async fn run_server(settings: &'static config::file::FileConfig) {
               || status::handles_action(req.uri().path())
             {
               status::handle_http(&req).await
+            } else if req.uri().path() == download::PATH {
+              download::handle_http(req).await
             } else if web::handles_path(req.uri().path()) {
               web::handle_http(req).await
             } else {
