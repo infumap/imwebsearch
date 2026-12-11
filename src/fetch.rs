@@ -20,6 +20,7 @@ mod wikipedia;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use bytes::Bytes;
 use log::{error, warn};
 use reqwest::Url;
 use serde::Serialize;
@@ -28,9 +29,10 @@ use tokio::time::{Instant, timeout_at};
 use crate::error::InfuResult;
 use browser::BrowserRenderer;
 use config::FetchConfig;
-use http::{DocumentKind, DownloadedDocument, HttpDownloader};
+use http::{DocumentKind, DownloadedDocument, HttpDownloader, is_pdf};
 use policy::{assert_public_destination, hosts_differ, normalize_url_scheme};
 pub(crate) use relay::RenderError;
+use relay::RenderMode;
 
 pub const DEFAULT_MAX_CHARS: usize = 8_000;
 pub const MAX_CHARS_CAP: usize = 100_000;
@@ -54,6 +56,11 @@ struct FetchState {
   pdf: Arc<pdf::PdfService>,
 }
 
+enum FetchedDocument {
+  Downloaded(DownloadedDocument),
+  CachedPdf { final_url: Url, bytes: Bytes, markdown: String },
+}
+
 impl FetchState {
   fn from_file() -> Result<Self, String> {
     let config = FetchConfig::from_file()?;
@@ -66,63 +73,32 @@ impl FetchState {
     })
   }
 
-  async fn fetch(&self, requested: Url) -> InfuResult<FetchedPage> {
+  fn deadline(&self) -> Instant {
     // A connected relay browser renders every page, and its user may have to
     // complete a challenge first, so it has its own budget.
     let budget =
       if self.relay.connected() { self.config.timeout.max(self.relay.timeout()) } else { self.config.timeout };
-    let deadline = Instant::now() + budget;
+    Instant::now() + budget
+  }
+
+  async fn fetch(&self, requested: Url) -> InfuResult<FetchedPage> {
+    let deadline = self.deadline();
     timeout_at(deadline, async {
       assert_public_destination(&requested).await?;
-      let _source_lock =
-        self.pdf.cache.lock("url", &cache::digest(requested.as_str().as_bytes()), deadline).await.unwrap_or(None);
-      let cached = self.pdf.cache.lookup(requested.as_str()).await.unwrap_or(None);
-      let mut revalidated = None;
-      if let Some(cached) = cached {
-        let final_url = Url::parse(&cached.source.final_url).map_err(|_| "Invalid cached PDF destination.")?;
-        assert_public_destination(&final_url).await?;
-        let unchanged = if cached.fresh {
-          true
-        } else {
-          match self.http.download_conditional(&final_url, &cached.source.validators).await {
-            Ok(http::DownloadOutcome::Unmodified) => true,
-            Ok(http::DownloadOutcome::Document(document)) => {
-              revalidated = Some(document);
-              false
-            }
-            Err(_) => false, // A fresh browser context may be required by the site.
-          }
-        };
-        if unchanged {
-          if !cached.fresh {
-            let _ = self.pdf.cache.publish(&cached.source.content_hash, cached.bytes, &cached.text, deadline).await;
-            let _ = self.pdf.cache.remember(cached.source.clone(), deadline).await;
-          }
-          let document = DownloadedDocument {
-            final_url,
-            content_type: "application/pdf".into(),
-            body: Vec::new(),
-            validators: cached.source.validators,
+      let _source_lock = self.lock_pdf_source(&requested, deadline).await;
+      let mut document = match self.download_document(&requested, deadline, RenderMode::Page).await? {
+        FetchedDocument::Downloaded(document) => document,
+        FetchedDocument::CachedPdf { final_url, markdown, .. } => {
+          return Ok(FetchedPage {
+            url: requested.to_string(),
+            final_url: final_url.to_string(),
+            content_type: "application/pdf".to_owned(),
+            text: markdown,
+            via: "pdf",
             transport: "pdf cache",
-          };
-          let requested = requested.clone();
-          return tokio::task::spawn_blocking(move || Self::finish(&requested, document, Some(cached.text.markdown)))
-            .await
-            .map_err(|error| format!("Cached PDF extraction worker failed: {error}"))?;
+          });
         }
-      }
-      // Suffixes and a previously validated PDF are routing hints only.
-      let used_direct = revalidated.is_some() || http::is_direct_text_url(&requested);
-      let mut document = if let Some(document) = revalidated {
-        document
-      } else if http::is_direct_text_url(&requested) {
-        self.http.download(&requested).await?
-      } else {
-        self.render(&requested, deadline).await?
       };
-      if document.kind() == DocumentKind::Html && used_direct {
-        document = self.render(&requested, deadline).await?;
-      }
       let native_text = if document.kind() == DocumentKind::Pdf {
         let source = cache::Source {
           url: requested.to_string(),
@@ -131,7 +107,7 @@ impl FetchState {
           content_hash: String::new(),
           checked_at: 0,
         };
-        Some(self.pdf.extract(bytes::Bytes::from(std::mem::take(&mut document.body)), source, deadline).await?.markdown)
+        Some(self.pdf.extract(Bytes::from(std::mem::take(&mut document.body)), source, deadline).await?.markdown)
       } else {
         None
       };
@@ -145,14 +121,61 @@ impl FetchState {
     .map_err(|_| "Web fetch exceeded its overall deadline.")?
   }
 
-  /// Render in the relay browser when one is connected, otherwise in the owned
-  /// headless browser. PDF responses retain the selected browser's session and
-  /// their bytes go to the native PDF extraction service.
-  async fn render(&self, requested: &Url, deadline: Instant) -> InfuResult<DownloadedDocument> {
+  async fn lock_pdf_source(&self, requested: &Url, deadline: Instant) -> Option<cache::FileLock> {
+    self.pdf.cache.lock("url", &cache::digest(requested.as_str().as_bytes()), deadline).await.unwrap_or(None)
+  }
+
+  async fn download_document(
+    &self,
+    requested: &Url,
+    deadline: Instant,
+    mode: RenderMode,
+  ) -> InfuResult<FetchedDocument> {
+    let mut revalidated = None;
+    if let Some(cached) = self.pdf.cache.lookup(requested.as_str()).await.unwrap_or(None) {
+      let final_url = Url::parse(&cached.source.final_url).map_err(|_| "Invalid cached PDF destination.")?;
+      assert_public_destination(&final_url).await?;
+      let unchanged = if cached.fresh {
+        true
+      } else {
+        match self.http.download_conditional(&final_url, &cached.source.validators).await {
+          Ok(http::DownloadOutcome::Unmodified) => true,
+          Ok(http::DownloadOutcome::Document(document)) => {
+            revalidated = Some(document);
+            false
+          }
+          Err(_) => false, // A fresh browser context may be required by the site.
+        }
+      };
+      if unchanged {
+        if !cached.fresh {
+          let _ =
+            self.pdf.cache.publish(&cached.source.content_hash, cached.bytes.clone(), &cached.text, deadline).await;
+          let _ = self.pdf.cache.remember(cached.source, deadline).await;
+        }
+        return Ok(FetchedDocument::CachedPdf { final_url, bytes: cached.bytes, markdown: cached.text.markdown });
+      }
+    }
+    // Suffixes and a previously validated PDF are routing hints only.
+    let direct = http::is_direct_text_url(requested);
+    let document = if let Some(document) = revalidated {
+      document
+    } else if direct {
+      self.http.download(requested).await?
+    } else {
+      return self.render(requested, deadline, mode).await.map(FetchedDocument::Downloaded);
+    };
+    let document =
+      if document.kind() == DocumentKind::Html { self.render(requested, deadline, mode).await? } else { document };
+    Ok(FetchedDocument::Downloaded(document))
+  }
+
+  /// Render in the relay browser when connected, otherwise in the owned headless browser.
+  async fn render(&self, requested: &Url, deadline: Instant, mode: RenderMode) -> InfuResult<DownloadedDocument> {
     if !self.relay.connected() {
       return self.browser.render(requested, deadline).await;
     }
-    self.relay.render(requested, deadline, false).await.map_err(Into::into)
+    self.relay.render(requested, deadline, mode).await.map_err(Into::into)
   }
 
   /// The whole extracted text; `pages::chunk` slices it for the response.
@@ -231,7 +254,7 @@ pub(crate) async fn render_in_relay(requested: &Url, deadline: Instant) -> Resul
     return Err(RenderError::Unavailable);
   }
   policy::assert_public_address(requested).await?;
-  let document = state.relay.render(requested, deadline, true).await?;
+  let document = state.relay.render(requested, deadline, RenderMode::SearchEngine).await?;
   if document.kind() != DocumentKind::Html {
     return Err("The rendered page is not an HTML document.".into());
   }
@@ -318,6 +341,33 @@ pub fn text_mime_type(page: &FetchedPage) -> String {
 /// Process-local number tagging one fetch's log lines, like `[search N]`.
 pub fn next_fetch_id() -> u64 {
   NEXT_FETCH_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub struct FetchedPdf {
+  pub final_url: Url,
+  pub bytes: Bytes,
+  pub transport: &'static str,
+}
+
+/// Return the original PDF from the fetch paths without invoking the text extractor.
+pub async fn fetch_pdf(url: &str) -> InfuResult<FetchedPdf> {
+  let requested = normalize_url_scheme(url.trim())?;
+  let state = state()?;
+  let deadline = state.deadline();
+  timeout_at(deadline, async {
+    assert_public_destination(&requested).await?;
+    let _source_lock = state.lock_pdf_source(&requested, deadline).await;
+    let (final_url, bytes, transport) = match state.download_document(&requested, deadline, RenderMode::RawPdf).await? {
+      FetchedDocument::Downloaded(document) => (document.final_url, Bytes::from(document.body), document.transport),
+      FetchedDocument::CachedPdf { final_url, bytes, .. } => (final_url, bytes, "pdf cache"),
+    };
+    if !is_pdf(&bytes) {
+      return Err("The URL did not return a PDF.".into());
+    }
+    Ok(FetchedPdf { final_url, bytes, transport })
+  })
+  .await
+  .map_err(|_| "Web fetch exceeded its overall deadline.")?
 }
 
 /// Fetch a page's whole text, or reuse it if fetched in the last ten minutes,

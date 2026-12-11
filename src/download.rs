@@ -2,16 +2,16 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE.txt for the full license text.
 
-//! `POST /download`: a page's whole text, for a program that stores documents (Infumap's `web_download_url`).
+//! `POST /download`: a page's whole text or original PDF, for a program that stores documents.
 //!
 //! A plain endpoint, not an MCP tool: the caller decides when to download and stores the result, so the document
 //! never has to pass through a model, and a fixed request and response need none of MCP's sessions or tool lists.
 //! Fetching is shared with `web_fetch`, including its page cache, so downloading a page a model has just read
 //! doesn't fetch it again.
 //!
-//! Request: `{"url": "https://…"}` with `Content-Type: application/json`. Success: 200, the text as the body, its
-//! type in `Content-Type` (Markdown for HTML and PDF), and the URL it was read from, after redirects, in
-//! `X-Final-Url`. Failure: a 4xx or 5xx status and `{"error": "…"}`, the message written to be shown as is.
+//! Request: `{"url": "https://…"}` with `Content-Type: application/json` and optional `"format": "pdf"`.
+//! Success: 200 with the text (Markdown for HTML and PDF) or original PDF as the body, its type in `Content-Type`,
+//! and the URL after redirects in `X-Final-Url`. Failure: a 4xx or 5xx status and `{"error": "…"}`.
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
@@ -32,6 +32,13 @@ const MAX_REQUEST_BYTES: usize = 16 * 1024;
 #[derive(Deserialize)]
 struct DownloadRequest {
   url: Option<String>,
+  format: Option<DownloadFormat>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum DownloadFormat {
+  Pdf,
 }
 
 pub async fn handle_http<B>(req: Request<B>) -> Response<Full<Bytes>>
@@ -79,26 +86,24 @@ where
 
   let started = std::time::Instant::now();
   let fetch_id = fetch::next_fetch_id();
-  let fetched = fetch::fetch_url(&url, fetch_id).await;
+  let fetched = match request.format {
+    Some(DownloadFormat::Pdf) => fetch::fetch_pdf(&url).await.and_then(|pdf| {
+      let detail = format!("PDF via {}, {} bytes", pdf.transport, pdf.bytes.len());
+      let response = download_response(pdf.final_url.as_str(), HeaderValue::from_static("application/pdf"), pdf.bytes)?;
+      Ok((response, detail))
+    }),
+    None => fetch::fetch_url(&url, fetch_id).await.and_then(|(page, cached)| {
+      let response = document(&page)?;
+      let transport = if cached { "page cache" } else { page.transport };
+      let detail = format!("{} via {transport}, {} chars", page.via, page.text.chars().count());
+      Ok((response, detail))
+    }),
+  };
   let ms = started.elapsed().as_millis();
   match fetched {
-    Ok((page, cached)) => {
-      let transport = if cached { "page cache" } else { page.transport };
-      match document(&page) {
-        Ok(result) => {
-          info!(
-            "[fetch {fetch_id}] Downloaded {} ({} via {transport}, {} chars, {ms} ms)",
-            url.trim(),
-            page.via,
-            page.text.chars().count()
-          );
-          result
-        }
-        Err(message) => {
-          warn!("[fetch {fetch_id}] Download failed {} ({ms} ms): {message}", url.trim());
-          error(StatusCode::BAD_GATEWAY, message)
-        }
-      }
+    Ok((response, detail)) => {
+      info!("[fetch {fetch_id}] Downloaded {} ({detail}, {ms} ms)", url.trim());
+      response
     }
     Err(e) => {
       warn!("[fetch {fetch_id}] Download failed {} ({ms} ms): {e}", url.trim());
@@ -114,15 +119,23 @@ fn document(page: &FetchedPage) -> Result<Response<Full<Bytes>>, &'static str> {
   }
   let content_type = HeaderValue::from_str(&format!("{}; charset=utf-8", fetch::text_mime_type(page)))
     .map_err(|_| "The page's content type can't be sent.")?;
+  download_response(&page.final_url, content_type, Bytes::from(page.text.clone()))
+}
+
+fn download_response(
+  final_url: &str,
+  content_type: HeaderValue,
+  bytes: Bytes,
+) -> Result<Response<Full<Bytes>>, &'static str> {
   // A parsed URL serializes as ASCII (punycode, percent-encoding), so it is a valid header value.
-  let final_url = HeaderValue::from_str(&page.final_url).map_err(|_| "The page's final URL can't be sent.")?;
+  let final_url = HeaderValue::from_str(final_url).map_err(|_| "The page's final URL can't be sent.")?;
   Ok(
     Response::builder()
       .status(StatusCode::OK)
       .header(CONTENT_TYPE, content_type)
       .header(FINAL_URL_HEADER, final_url)
       .header(CACHE_CONTROL, "no-store")
-      .body(Full::new(Bytes::from(page.text.clone())))
+      .body(Full::new(bytes))
       .expect("Static response parts are valid"),
   )
 }

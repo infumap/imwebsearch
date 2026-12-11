@@ -53,11 +53,18 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(70);
 /// Tabs the extension renders at once.
 const CONCURRENT_JOBS: usize = 2;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RenderMode {
+  Page,
+  RawPdf,
+  SearchEngine,
+}
+
 pub(super) struct Relay {
   token: Option<String>,
   timeout: Duration,
   /// Zero when native PDF extraction is not configured.
-  pdf_limit: usize,
+  text_pdf_limit: usize,
   html_dump_dir: Option<std::path::PathBuf>,
   connection: StdMutex<Option<Connection>>,
   slots: Semaphore,
@@ -77,16 +84,17 @@ struct Connection {
 
 struct PendingReply {
   sender: oneshot::Sender<Reply>,
+  pdf_limit: usize,
   pdf_body: Vec<u8>,
 }
 
 impl PendingReply {
-  fn append_pdf(&mut self, data: &str, limit: usize) -> InfuResult<()> {
+  fn append_pdf(&mut self, data: &str) -> InfuResult<()> {
     if data.len() > PDF_CHUNK_BYTES.div_ceil(3) * 4 {
       return Err("Registered browser returned an oversized PDF chunk.".into());
     }
     let bytes = BASE64_STANDARD.decode(data).map_err(|_| "Registered browser returned an invalid PDF chunk.")?;
-    if bytes.len() > PDF_CHUNK_BYTES || bytes.len() > limit.saturating_sub(self.pdf_body.len()) {
+    if bytes.len() > PDF_CHUNK_BYTES || bytes.len() > self.pdf_limit.saturating_sub(self.pdf_body.len()) {
       return Err("Registered browser PDF exceeds its byte limit.".into());
     }
     self.pdf_body.extend_from_slice(&bytes);
@@ -154,7 +162,7 @@ impl Relay {
     Self {
       token: config.relay_token.clone(),
       timeout: config.relay_timeout,
-      pdf_limit: if config.gpu_tools_url.is_some() { MAX_PDF_BYTES } else { 0 },
+      text_pdf_limit: if config.gpu_tools_url.is_some() { MAX_PDF_BYTES } else { 0 },
       html_dump_dir: config.html_dump_dir.clone(),
       connection: StdMutex::new(None),
       slots: Semaphore::new(CONCURRENT_JOBS),
@@ -201,7 +209,7 @@ impl Relay {
     &self,
     requested: &Url,
     deadline: Instant,
-    search_engines_allowed: bool,
+    mode: RenderMode,
   ) -> Result<DownloadedDocument, RenderError> {
     let _permit = timeout_at(deadline, self.slots.acquire())
       .await
@@ -210,7 +218,13 @@ impl Relay {
     let connection = self.connection.lock().expect("Relay lock poisoned").clone().ok_or(RenderError::Unavailable)?;
     let id = self.next_id.fetch_add(1, Ordering::Relaxed);
     let (sender, receiver) = oneshot::channel();
-    connection.pending.lock().expect("Relay lock poisoned").insert(id, PendingReply { sender, pdf_body: Vec::new() });
+    // A raw download can use the captured bytes even when this server has no extractor.
+    let pdf_limit = if mode == RenderMode::RawPdf { MAX_PDF_BYTES } else { self.text_pdf_limit };
+    connection
+      .pending
+      .lock()
+      .expect("Relay lock poisoned")
+      .insert(id, PendingReply { sender, pdf_limit, pdf_body: Vec::new() });
     let job = PendingJob { id, connection: &connection, finished: false };
     // Leave the extension a moment to send its answer before our deadline.
     let budget = deadline.saturating_duration_since(Instant::now()).saturating_sub(Duration::from_secs(1));
@@ -220,7 +234,7 @@ impl Relay {
       "url": requested.as_str(),
       "timeout_ms": budget.as_millis() as u64,
       "limit": MAX_RENDERED_BYTES,
-      "pdf_limit": self.pdf_limit,
+      "pdf_limit": pdf_limit,
       "dump": self.html_dump_dir.is_some(),
     });
     connection.outgoing.send(Message::text(message.to_string())).map_err(|_| "Browser relay disconnected.")?;
@@ -240,13 +254,13 @@ impl Relay {
     }
     let final_url = Url::parse(reply.url.as_deref().ok_or("Registered browser returned no final URL.")?)
       .map_err(|_| "Registered browser returned an invalid final URL.")?;
-    if search_engines_allowed {
+    if mode == RenderMode::SearchEngine {
       assert_public_address(&final_url).await?;
     } else {
       assert_public_destination(&final_url).await?;
     }
     let (body, content_type) = if reply.pdf {
-      if self.pdf_limit == 0 {
+      if pdf_limit == 0 {
         return Err(InfuError::from(super::pdf::UNSUPPORTED).into());
       }
       if reply.pdf_size != Some(reply.pdf_body.len()) || !is_pdf(&reply.pdf_body) {
@@ -413,7 +427,7 @@ impl Relay {
         Ok(Incoming::PdfChunk { id, data }) => {
           let mut jobs = pending.lock().expect("Relay lock poisoned");
           if let Some(job) = jobs.get_mut(&id)
-            && let Err(error) = job.append_pdf(&data, self.pdf_limit)
+            && let Err(error) = job.append_pdf(&data)
           {
             let job = jobs.remove(&id).expect("Pending relay job disappeared");
             let _ = job.sender.send(Reply { error: Some(error.to_string()), ..Reply::default() });

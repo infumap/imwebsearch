@@ -75,3 +75,4 @@ MCP endpoints:
 Download endpoint, for programs that store documents rather than read them (Infumap's `web_download_url`):
 
 - `POST http://127.0.0.1:8791/download` with `{"url": "https://…"}` as `application/json`. Returns the page's whole text as the body (Markdown for HTML and PDF), its type in `Content-Type` and the URL it was read from, after redirects, in `X-Final-Url`. Errors return a 4xx or 5xx status and `{"error": "…"}`.
+- Add `"format": "pdf"` to get the original PDF bytes as `application/pdf` with the same `X-Final-Url` header. This mode requires a PDF response and works without a PDF text extractor, including for scanned PDFs. The PDF download limit is 128 MiB.
