@@ -3,6 +3,7 @@
 // See LICENSE.txt for the full license text.
 
 mod bootstrap;
+mod browse;
 mod browser;
 mod cache;
 mod config;
@@ -27,12 +28,13 @@ use serde::Serialize;
 use tokio::time::{Instant, timeout_at};
 
 use crate::error::InfuResult;
+pub(crate) use browse::{browse_in_relay, check_steps};
 use browser::BrowserRenderer;
 use config::FetchConfig;
 use http::{DocumentKind, DownloadedDocument, HttpDownloader, is_pdf};
 use policy::{assert_public_destination, hosts_differ, normalize_url_scheme};
-pub(crate) use relay::RenderError;
 use relay::RenderMode;
+pub(crate) use relay::{BrowseFailure, RenderError};
 
 pub const DEFAULT_MAX_CHARS: usize = 8_000;
 pub const MAX_CHARS_CAP: usize = 100_000;
@@ -243,6 +245,11 @@ pub fn accept_relay<B>(req: hyper::Request<B>) -> hyper::Response<http_body_util
 /// Whether a relay browser may connect, for search plugins to know up front.
 pub fn relay_configured() -> bool {
   FETCH_STATE.get().is_some_and(|state| state.as_ref().is_ok_and(|state| state.relay.enabled()))
+}
+
+/// The configured time allowed for a relay job, used as the default budget of a browse request.
+pub fn relay_timeout() -> InfuResult<std::time::Duration> {
+  Ok(state()?.relay.timeout())
 }
 
 /// Render an http or https page in the relay browser for a search plugin, never

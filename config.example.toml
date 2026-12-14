@@ -180,6 +180,10 @@ token = ""
 # verification (fetch.timeout_secs applies if larger). Keep it below the MCP
 # client's timeout (Infumap's default is 60 seconds).
 timeout_secs = 55
+# Bearer token for POST /browse, which runs steps (navigate, click, fetch from
+# the page, evaluate script) in the relay browser for other programs. At least
+# 32 characters, different from token. Empty disables the endpoint.
+browse_token = ""
 
 [fetch]
 timeout_secs = 30

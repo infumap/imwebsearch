@@ -76,3 +76,8 @@ Download endpoint, for programs that store documents rather than read them (Infu
 
 - `POST http://127.0.0.1:8791/download` with `{"url": "https://…"}` as `application/json`. Returns the page's whole text as the body (Markdown for HTML and PDF), its type in `Content-Type` and the URL it was read from, after redirects, in `X-Final-Url`. Errors return a 4xx or 5xx status and `{"error": "…"}`.
 - Add `"format": "pdf"` to get the original PDF bytes as `application/pdf` with the same `X-Final-Url` header. This mode requires a PDF response and works without a PDF text extractor, including for scanned PDFs. The PDF download limit is 128 MiB.
+
+Browse endpoint, for programs that drive a site through the relay browser (disabled unless `browser_relay.browse_token` is set):
+
+- `POST http://127.0.0.1:8791/browse` with `Authorization: Bearer <browse_token>` and `{"steps": [...], "timeout_secs": 120}` as `application/json`. Runs the steps in one tab of the connected relay browser and returns `{"url", "outputs", "responses"}`. `timeout_secs` defaults to `browser_relay.timeout_secs`, at most 3600. Steps and results are described in [extension/README.md](extension/README.md#browse-jobs).
+- Errors return `{"error", "reason", "step", "status"}`: `reason` is `invalid_request` (400), `unauthorized` (401), `unavailable` (503, no browser connected), `challenge` (503, a verification challenge is waiting in its tab), `timeout` (504) or `failed` (502, with the upstream HTTP `status` when there was one). `step` is the zero-based step that failed.

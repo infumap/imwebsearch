@@ -276,6 +276,34 @@ The relay browser renders a few pages at once, shared with `fetch_page`, and
 shows each page in a tab. Declare `max_concurrent` and a modest
 `requests_per_minute` for providers that use it.
 
+## Browsing in the browser relay
+
+For pages that need more than one load, such as clicking, scrolling, reading
+the page's own network responses or fetching from inside it, a plugin may
+instead ask imwebsearch to run browse steps in one relay tab. The method is
+listed beside `imwebsearch/render` in the `initialize` capabilities:
+
+```json
+"capabilities": { "experimental": { "imwebsearch/render": {}, "imwebsearch/browse": {} } }
+```
+
+```json
+{ "jsonrpc": "2.0", "id": "b1", "method": "imwebsearch/browse",
+  "params": { "steps": [
+    { "action": "goto", "url": "https://example.com/search?q=rust" },
+    { "action": "click", "text": "More results", "navigate": true },
+    { "action": "snapshot" }
+  ], "timeout_ms": 15000 } }
+```
+
+The steps, their outputs and the result are described in the extension's
+[README](extension/README.md#browse-jobs). The result is
+`{ "url", "outputs", "responses" }`. `timeout_ms` works as for
+`imwebsearch/render`, and the whole job must still fit the attempt deadline.
+Invalid steps get error `-32602` naming the step. Other failures are error
+`-32001` with the same `data.reason` values as `imwebsearch/render`, plus
+`data.step`, the zero-based step that failed, when known.
+
 ## Example exchange
 
 Lines sent by imwebsearch are marked `>`, plugin replies `<`.

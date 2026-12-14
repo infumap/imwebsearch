@@ -303,11 +303,13 @@ pub struct BrowserRelayConfig {
   /// Shared secret the relay extension presents; empty disables the relay.
   pub token: String,
   pub timeout_secs: u64,
+  /// Bearer token for `POST /browse`; empty disables that endpoint.
+  pub browse_token: String,
 }
 
 impl Default for BrowserRelayConfig {
   fn default() -> Self {
-    Self { token: String::new(), timeout_secs: 55 }
+    Self { token: String::new(), timeout_secs: 55, browse_token: String::new() }
   }
 }
 
@@ -456,6 +458,20 @@ impl FileConfig {
     }
     if !(5..=3600).contains(&relay.timeout_secs) {
       return Err("browser_relay.timeout_secs must be between 5 and 3600.".to_owned());
+    }
+    relay.browse_token = relay.browse_token.trim().to_owned();
+    if !relay.browse_token.is_empty() {
+      if relay.browse_token.len() < 32 || !relay.browse_token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err("browser_relay.browse_token must be empty or at least 32 printable ASCII characters.".to_owned());
+      }
+      if relay.token.is_empty() {
+        return Err(
+          "browser_relay.browse_token needs browser_relay.token: browsing runs in the relay browser.".to_owned(),
+        );
+      }
+      if relay.browse_token == relay.token {
+        return Err("browser_relay.browse_token must differ from browser_relay.token.".to_owned());
+      }
     }
     let fetch = &mut self.fetch;
     for (field, value, cap) in [

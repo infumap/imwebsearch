@@ -6,7 +6,7 @@
 //! plugin process and its process group. Dropping an unfinished session kills
 //! the group at once; `finish` allows a short exit grace in the background.
 //! During a search, the plugin may ask imwebsearch to render a page in the
-//! browser relay.
+//! browser relay, or to run browse steps there.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::error::InfuError;
-use crate::fetch::RenderError;
+use crate::fetch::{BrowseFailure, RenderError};
 
 use super::mcp::{initialize_params, matching_reply, negotiated_protocol, unexpected};
 use super::{ProviderError, ProviderErrorKind, ProviderResult};
@@ -32,6 +32,7 @@ const EXIT_GRACE: Duration = Duration::from_secs(1);
 const MAX_STDERR_LINES: usize = 64;
 const MAX_STDERR_LINE_CHARS: usize = 1000;
 const RENDER_METHOD: &str = "imwebsearch/render";
+const BROWSE_METHOD: &str = "imwebsearch/browse";
 /// Left for the plugin to use a rendered page before its attempt deadline.
 const RENDER_REPLY_MARGIN: Duration = Duration::from_secs(1);
 
@@ -91,7 +92,7 @@ impl Session {
     };
     let mut params = initialize_params();
     if render_until.is_some() && crate::fetch::relay_configured() {
-      params["capabilities"]["experimental"] = json!({ RENDER_METHOD: {} });
+      params["capabilities"]["experimental"] = json!({ RENDER_METHOD: {}, BROWSE_METHOD: {} });
     }
     let result = session.request("initialize", params).await?;
     negotiated_protocol(&result)?;
@@ -127,6 +128,7 @@ impl Session {
     match (method, self.render_until) {
       (Some("ping"), _) => Ok(json!({})),
       (Some(RENDER_METHOD), Some(until)) => self.render(params.unwrap_or(&Value::Null), until).await,
+      (Some(BROWSE_METHOD), Some(until)) => self.browse(params.unwrap_or(&Value::Null), until).await,
       _ => Err(json!({ "code": -32601, "message": "Method not found." })),
     }
   }
@@ -156,19 +158,52 @@ impl Session {
         Ok(json!({ "url": final_url.as_str(), "html": html }))
       }
       Err(error) => {
-        let (reason, status) = match &error {
-          RenderError::Unavailable => ("unavailable", None),
-          RenderError::Timeout(_) => ("timeout", None),
-          RenderError::Challenge => ("challenge", None),
-          RenderError::Other(error) => ("failed", error.http_status()),
-        };
-        let message = InfuError::from(error).to_string();
-        info!("[plugin {} {}] Relay render from {host} failed: {message}", self.name, self.pid);
-        let mut data = json!({ "reason": reason });
-        if let Some(status) = status {
-          data["status"] = json!(status);
-        }
-        Err(json!({ "code": -32001, "message": message, "data": data }))
+        let error = relay_error(BrowseFailure { error, step: None });
+        info!(
+          "[plugin {} {}] Relay render from {host} failed: {}",
+          self.name,
+          self.pid,
+          error["message"].as_str().unwrap_or_default()
+        );
+        Err(error)
+      }
+    }
+  }
+
+  /// Run browse steps in the relay browser, bounded like `render`. Only the
+  /// step count is logged: steps may hold queries and form values.
+  async fn browse(&self, params: &Value, until: Instant) -> Result<Value, Value> {
+    let invalid = |reason: String| json!({ "code": -32602, "message": reason });
+    let steps = params.get("steps").ok_or_else(|| invalid("Expected steps and an optional timeout_ms.".to_owned()))?;
+    crate::fetch::check_steps(steps).map_err(invalid)?;
+    let mut deadline = until.checked_sub(RENDER_REPLY_MARGIN).unwrap_or(until);
+    match params.get("timeout_ms") {
+      None | Some(Value::Null) => {}
+      Some(timeout) => {
+        let timeout =
+          timeout.as_u64().ok_or_else(|| invalid("timeout_ms must be a non-negative integer.".to_owned()))?;
+        deadline = deadline.min(Instant::now() + Duration::from_millis(timeout));
+      }
+    }
+    let count = steps.as_array().map_or(0, Vec::len);
+    match crate::fetch::browse_in_relay(steps, deadline).await {
+      Ok(browsed) => {
+        info!("[plugin {} {}] Relay ran {count} browse steps.", self.name, self.pid);
+        Ok(json!({
+          "url": browsed.url.as_ref().map(Url::as_str),
+          "outputs": browsed.outputs,
+          "responses": browsed.responses,
+        }))
+      }
+      Err(failure) => {
+        let error = relay_error(failure);
+        info!(
+          "[plugin {} {}] Relay browse of {count} steps failed: {}",
+          self.name,
+          self.pid,
+          error["message"].as_str().unwrap_or_default()
+        );
+        Err(error)
       }
     }
   }
@@ -279,6 +314,25 @@ fn log_stderr(name: &'static str, pid: u32, stderr: ChildStderr) -> JoinHandle<(
       }
     }
   })
+}
+
+/// The JSON-RPC error for a failed relay render or browse; see PLUGINS.md.
+fn relay_error(failure: BrowseFailure) -> Value {
+  let (reason, status) = match &failure.error {
+    RenderError::Unavailable => ("unavailable", None),
+    RenderError::Timeout(_) => ("timeout", None),
+    RenderError::Challenge => ("challenge", None),
+    RenderError::Other(error) => ("failed", error.http_status()),
+  };
+  let message = InfuError::from(failure.error).to_string();
+  let mut data = json!({ "reason": reason });
+  if let Some(status) = status {
+    data["status"] = json!(status);
+  }
+  if let Some(step) = failure.step {
+    data["step"] = json!(step);
+  }
+  json!({ "code": -32001, "message": message, "data": data })
 }
 
 fn transient(message: &'static str) -> ProviderError {

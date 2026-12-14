@@ -33,7 +33,7 @@ use hyper_util::rt::TokioIo;
 use jiff::Timestamp;
 use reqwest::Url;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -45,7 +45,7 @@ use super::http::{DownloadedDocument, Validators, is_pdf};
 use super::policy::{assert_public_address, assert_public_destination};
 
 /// Bumped when the message format changes; the extension must match.
-const PROTOCOL_VERSION: u64 = 2;
+const PROTOCOL_VERSION: u64 = 3;
 const PDF_CHUNK_BYTES: usize = 64 * 1024;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// The extension pings every 20 seconds to keep its service worker alive.
@@ -155,6 +155,47 @@ struct Reply {
   etag: Option<String>,
   #[serde(default)]
   last_modified: Option<String>,
+  /// Browse jobs: what the steps returned, in step order.
+  #[serde(default)]
+  outputs: Option<Vec<Value>>,
+  /// Browse jobs: network responses that matched a capture pattern.
+  #[serde(default)]
+  responses: Option<Vec<Value>>,
+  /// Browse jobs: the zero-based step that failed.
+  #[serde(default)]
+  step: Option<usize>,
+}
+
+/// What a browse job returned.
+pub(crate) struct Browsed {
+  /// The tab's URL after the last step, when it shows an http or https page.
+  pub url: Option<Url>,
+  pub outputs: Vec<Value>,
+  pub responses: Vec<Value>,
+}
+
+/// A failed browse job, with the zero-based step that failed when known.
+pub(crate) struct BrowseFailure {
+  pub error: RenderError,
+  pub step: Option<usize>,
+}
+
+impl From<RenderError> for BrowseFailure {
+  fn from(error: RenderError) -> Self {
+    Self { error, step: None }
+  }
+}
+
+impl From<InfuError> for BrowseFailure {
+  fn from(error: InfuError) -> Self {
+    RenderError::from(error).into()
+  }
+}
+
+impl From<&str> for BrowseFailure {
+  fn from(message: &str) -> Self {
+    RenderError::from(message).into()
+  }
 }
 
 impl Relay {
@@ -211,38 +252,21 @@ impl Relay {
     deadline: Instant,
     mode: RenderMode,
   ) -> Result<DownloadedDocument, RenderError> {
-    let _permit = timeout_at(deadline, self.slots.acquire())
-      .await
-      .map_err(|_| RenderError::Timeout("Browser relay deadline expired while queued."))?
-      .map_err(|_| "Browser relay is shutting down.")?;
-    let connection = self.connection.lock().expect("Relay lock poisoned").clone().ok_or(RenderError::Unavailable)?;
-    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-    let (sender, receiver) = oneshot::channel();
     // A raw download can use the captured bytes even when this server has no extractor.
     let pdf_limit = if mode == RenderMode::RawPdf { MAX_PDF_BYTES } else { self.text_pdf_limit };
-    connection
-      .pending
-      .lock()
-      .expect("Relay lock poisoned")
-      .insert(id, PendingReply { sender, pdf_limit, pdf_body: Vec::new() });
-    let job = PendingJob { id, connection: &connection, finished: false };
-    // Leave the extension a moment to send its answer before our deadline.
-    let budget = deadline.saturating_duration_since(Instant::now()).saturating_sub(Duration::from_secs(1));
-    let message = json!({
-      "type": "fetch",
-      "id": id,
-      "url": requested.as_str(),
-      "timeout_ms": budget.as_millis() as u64,
-      "limit": MAX_RENDERED_BYTES,
-      "pdf_limit": pdf_limit,
-      "dump": self.html_dump_dir.is_some(),
-    });
-    connection.outgoing.send(Message::text(message.to_string())).map_err(|_| "Browser relay disconnected.")?;
-    let reply = timeout_at(deadline, receiver)
-      .await
-      .map_err(|_| RenderError::Timeout("The registered browser did not return the page before the deadline."))?
-      .map_err(|_| "The registered browser disconnected during the fetch.")?;
-    job.finish();
+    let reply = self
+      .exchange(deadline, pdf_limit, |id, timeout_ms| {
+        json!({
+          "type": "fetch",
+          "id": id,
+          "url": requested.as_str(),
+          "timeout_ms": timeout_ms,
+          "limit": MAX_RENDERED_BYTES,
+          "pdf_limit": pdf_limit,
+          "dump": self.html_dump_dir.is_some(),
+        })
+      })
+      .await?;
     if reply.verification_pending {
       return Err(RenderError::Challenge);
     }
@@ -290,6 +314,73 @@ impl Relay {
       },
       transport: "relay",
     })
+  }
+
+  /// Run browse steps in one tab of the registered browser. The caller has
+  /// validated the steps; the final URL is checked here.
+  pub async fn browse(&self, steps: &Value, deadline: Instant) -> Result<Browsed, BrowseFailure> {
+    let reply = self
+      .exchange(deadline, 0, |id, timeout_ms| {
+        json!({ "type": "browse", "id": id, "steps": steps, "timeout_ms": timeout_ms, "limit": MAX_RENDERED_BYTES })
+      })
+      .await?;
+    let step = reply.step;
+    let fail = |error: RenderError| BrowseFailure { error, step };
+    if reply.verification_pending {
+      return Err(fail(RenderError::Challenge));
+    }
+    if let Some(status) = reply.status {
+      return Err(fail(InfuError::from_http_status(status).into()));
+    }
+    if let Some(error) = reply.error {
+      return Err(fail(InfuError::from(format!("Registered browser: {error}")).into()));
+    }
+    if reply.pdf || !reply.pdf_body.is_empty() {
+      return Err(fail("Registered browser returned a PDF for a browse job.".into()));
+    }
+    let url = match reply.url {
+      Some(url) => {
+        let url = Url::parse(&url).map_err(|_| fail("Registered browser returned an invalid final URL.".into()))?;
+        assert_public_address(&url).await.map_err(|error| fail(error.into()))?;
+        Some(url)
+      }
+      None => None,
+    };
+    Ok(Browsed { url, outputs: reply.outputs.unwrap_or_default(), responses: reply.responses.unwrap_or_default() })
+  }
+
+  /// Send one job to the registered browser and wait for its reply, holding a
+  /// relay slot meanwhile. `message` builds the job from its id and the time
+  /// the extension has for it.
+  async fn exchange(
+    &self,
+    deadline: Instant,
+    pdf_limit: usize,
+    message: impl FnOnce(u64, u64) -> Value,
+  ) -> Result<Reply, RenderError> {
+    let _permit = timeout_at(deadline, self.slots.acquire())
+      .await
+      .map_err(|_| RenderError::Timeout("Browser relay deadline expired while queued."))?
+      .map_err(|_| "Browser relay is shutting down.")?;
+    let connection = self.connection.lock().expect("Relay lock poisoned").clone().ok_or(RenderError::Unavailable)?;
+    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+    let (sender, receiver) = oneshot::channel();
+    connection
+      .pending
+      .lock()
+      .expect("Relay lock poisoned")
+      .insert(id, PendingReply { sender, pdf_limit, pdf_body: Vec::new() });
+    let job = PendingJob { id, connection: &connection, finished: false };
+    // Leave the extension a moment to send its answer before our deadline.
+    let budget = deadline.saturating_duration_since(Instant::now()).saturating_sub(Duration::from_secs(1));
+    let message = message(id, budget.as_millis() as u64);
+    connection.outgoing.send(Message::text(message.to_string())).map_err(|_| "Browser relay disconnected.")?;
+    let reply = timeout_at(deadline, receiver)
+      .await
+      .map_err(|_| RenderError::Timeout("The registered browser did not reply before the deadline."))?
+      .map_err(|_| "The registered browser disconnected during the job.")?;
+    job.finish();
+    Ok(reply)
   }
 
   /// Answer a WebSocket upgrade on `/browser-relay`.

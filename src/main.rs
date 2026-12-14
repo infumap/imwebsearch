@@ -3,6 +3,7 @@
 // See LICENSE.txt for the full license text.
 
 mod allocation;
+mod browse;
 mod budget;
 mod config;
 mod download;
@@ -188,9 +189,7 @@ async fn run_server(settings: &'static config::file::FileConfig) {
     );
   }
   if config.exa.is_some() {
-    info!(
-      "Exa Instant: local caps 2/rolling second, 20/rolling minute; ~2500 searches/month"
-    );
+    info!("Exa Instant: local caps 2/rolling second, 20/rolling minute; ~2500 searches/month");
   }
   if config.tavily.is_some() {
     info!("Tavily Basic: local cap 20/rolling minute; 1000 searches/month ($0.008/search)");
@@ -294,6 +293,9 @@ async fn run_server(settings: &'static config::file::FileConfig) {
     info!("Browser relay disabled; set browser_relay.token to enable it.");
   } else {
     info!("Browser relay endpoint: ws://{addr}/browser-relay");
+    if !settings.browser_relay.browse_token.is_empty() {
+      info!("Browse endpoint (POST, bearer token): http://{addr}/browse");
+    }
   }
   search::log_persisted_cooldowns().await;
   let usage_refresh = tokio::spawn(search::refresh_provider_usage());
@@ -329,6 +331,8 @@ async fn run_server(settings: &'static config::file::FileConfig) {
               status::handle_http(&req).await
             } else if req.uri().path() == download::PATH {
               download::handle_http(req).await
+            } else if req.uri().path() == browse::PATH {
+              browse::handle_http(req).await
             } else if web::handles_path(req.uri().path()) {
               web::handle_http(req).await
             } else {

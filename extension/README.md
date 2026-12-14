@@ -28,14 +28,14 @@ fetches use the headless browser as before.
    and save. The status changes to `connected`, and the server's status page shows
    `Browser relay: Connected`.
 
-Upgrade the server and extension together: relay protocol version 2 requires
-extension version 0.2.0 or newer. After updating, reload the extension at
-`chrome://extensions` and accept its new `debugger` permission. The extension
-attaches only to temporary tabs fetching likely or detected PDFs, so it can
-capture response bytes before Chrome's viewer or download handler consumes them.
-Ordinary page fetches do not attach the debugger. Chrome may show a debugging
-notification during PDF capture. Opening DevTools in an attached tab interrupts
-the fetch.
+Upgrade the server and extension together: relay protocol version 3 requires
+extension version 0.3.0 or newer. After updating, reload the extension at
+`chrome://extensions`. The extension attaches the `debugger` only to temporary
+tabs fetching likely or detected PDFs, so it can capture response bytes before
+Chrome's viewer or download handler consumes them, and to browse jobs that
+capture responses, evaluate script or click with `trusted`. Ordinary page
+fetches do not attach it. Chrome shows a debugging notification while it is
+attached. Opening DevTools in an attached tab interrupts the job.
 
 The server binds `127.0.0.1` by default. For a browser on another machine, bind
 the server to a private interface such as a WireGuard address and use that URL.
@@ -74,6 +74,69 @@ The token and pages travel over unencrypted `ws://`, so do not expose the port p
   with an error, so close it if the page shows nothing to complete.
 - One browser is registered at a time; a new connection replaces the old one.
   The server runs at most two relay fetches at once.
+
+## Browse jobs
+
+Besides rendering one page, the server can send a browse job: up to 100 steps
+run in order in one new tab, which closes when they finish. Search plugins send
+them with `imwebsearch/browse` (see [PLUGINS.md](../PLUGINS.md)); other programs
+use `POST /browse` with `browser_relay.browse_token` (see the
+[README](../README.md)). Steps can evaluate script and send requests with the
+profile's cookies, which is why the HTTP endpoint needs its own token.
+
+```json
+{"steps": [
+  {"action": "capture", "pattern": "/api/news\\?"},
+  {"action": "goto", "url": "https://example.com/company/ACME/news"},
+  {"action": "wait", "response": "/api/news\\?", "timeout_ms": 15000},
+  {"action": "fetch", "url": "/api/news?symbol=ACME&from=2024-01-01&page=2"}
+]}
+```
+
+Every step is an object with an `action` and that action's fields. Unknown
+actions and fields are refused before the job starts.
+
+| Action | Fields | Does |
+| --- | --- | --- |
+| `goto` | `url` (absolute http or https) | Navigate and wait for the document to settle, waiting on verification challenges as page fetches do. Fails on an HTTP error status or a file download. |
+| `wait` | `selector`, `text`, `url`, `response`, optional `timeout_ms` | Wait until every given condition holds: an element matches the CSS `selector`, the page text contains `text` (case-insensitive), the page URL matches the regular expression `url`, a captured response's URL matches the regular expression `response`. Fails after `timeout_ms`, or at the job deadline. |
+| `click` | `selector` and/or `text`, `index`, `navigate`, `trusted` | Click the `index`th (default first) element matching `selector`, or a link, button or similar control whose text contains `text`. With `navigate`, then wait for the navigation it starts and for the document to settle. With `trusted`, click through the debugger as a real mouse would, for pages that ignore script clicks. |
+| `fill` | `selector`, `value` | Set an input, textarea or select's value and fire `input` and `change`. |
+| `scroll` | `selector` and/or `text`, `times`, `pause_ms` | Scroll a matching element into view, or to the bottom of the page; repeat `times` with `pause_ms` (default 1000) between, for pages that load more as you scroll. |
+| `sleep` | `ms` | Wait. |
+| `capture` | `pattern` | From now on, record every network response whose URL matches the regular expression, with its body. Put it before the `goto` whose requests it should see. |
+| `fetch` | `url`, `method`, `headers`, `body`, `binary` | Send a request from the page's own script context, with its cookies and any headers its scripts add, and return the response. `url` may be relative to the page. The page's content security policy applies. |
+| `snapshot` | `format` (`html`, the default, or `text`) | Return the page as cleaned HTML, captured as page fetches are, or as its visible text. |
+| `eval` | `expression` | Evaluate JavaScript in the page and return its JSON value, awaiting a promise. |
+
+Steps that read or act on the page need an earlier `goto`. Regular expressions
+use JavaScript syntax.
+
+The result holds the tab's final URL, the steps' `outputs` and the captured
+`responses`:
+
+```json
+{
+  "url": "https://example.com/company/ACME/news",
+  "outputs": [
+    {"step": 3, "action": "fetch", "url": "https://…", "status": 200, "content_type": "application/json", "body": "{…}"}
+  ],
+  "responses": [
+    {"url": "https://…", "status": 200, "mime_type": "application/json", "resource_type": "XHR", "body": "{…}"}
+  ]
+}
+```
+
+- `fetch` outputs carry `url`, `status`, `content_type` and either `body` (text)
+  or, with `binary`, `base64`. A non-2xx status is returned, not an error.
+- `snapshot` outputs carry `url` and `html` or `text`; `eval` outputs carry `value`.
+- Captured responses carry `body` or `base64`, or `error` when the body could not
+  be read. Bodies of responses that never finish loading are not included.
+- Outputs and captured responses share a 16 MiB limit, and at most 500
+  responses are captured. Exceeding either fails the job.
+- A failure reports the zero-based `step` that failed. If the deadline passes
+  during a verification challenge, the tab stays open for the user, as for
+  page fetches.
 
 ## Limits
 

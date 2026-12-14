@@ -4,11 +4,13 @@
 
 // Holds a WebSocket to the imwebsearch server and renders the pages it asks
 // for in active tabs of the user's current window, so the user can watch them
-// and complete verification challenges.
+// and complete verification challenges. Besides rendering one page, the server
+// can ask for a browse job: a list of steps (navigate, wait, click, capture
+// network responses, fetch from the page, evaluate script) run in one tab.
 
-importScripts('capture.js');
+importScripts('capture.js', 'browse.js');
 
-const PROTOCOL_VERSION = 2;
+const PROTOCOL_VERSION = 3;
 const PDF_CHUNK_BYTES = 64 * 1024;
 const PDF_SEND_BUFFER_BYTES = 256 * 1024;
 const DEFAULT_SERVER_URL = 'ws://127.0.0.1:8791/browser-relay';
@@ -137,7 +139,10 @@ function handle(message) {
       setStatus('connected');
       break;
     case 'fetch':
-      runJob(message);
+      runJob(message, 'render');
+      break;
+    case 'browse':
+      runJob(message, 'browse');
       break;
     case 'cancel': {
       const job = jobs.get(message.id);
@@ -147,18 +152,24 @@ function handle(message) {
   }
 }
 
-async function runJob(request) {
-  const job = {id: request.id, tabId: null, previousTabId: null, tabClosed: false, ruleIds: [], cancelled: false, challenged: false, notified: false,
+async function runJob(request, kind) {
+  const job = {id: request.id, kind, tabId: null, previousTabId: null, tabClosed: false, ruleIds: [], cancelled: false, challenged: false, notified: false,
     mainFrames: new Set(), status: null, contentType: null, navError: null, download: null,
     socket, finished: false, debuggerAttached: false, mainFrameId: null, capturingPdf: false, pdfResult: null,
     pdfCaptureStarted: false, pdfRetryUrl: null, pdfRetryStartedAt: null,
-    captureError: null, pdfLimit: request.pdf_limit, deadline: Date.now() + request.timeout_ms};
+    captureError: null, pdfLimit: request.pdf_limit, deadline: Date.now() + request.timeout_ms,
+    // Browse jobs only: the step running, navigations seen, and captured network responses.
+    step: null, navigations: 0, limit: request.limit, outputBytes: 0, captures: [], pendingResponses: new Map(),
+    responses: [], bodyReads: 0, networkEnabled: false};
   jobs.set(job.id, job);
   let result;
   try {
-    result = await render(request, job);
+    result = kind === 'browse' ? await browse(request, job) : await render(request, job);
   } catch (error) {
-    result = {error: String(error.message || error)};
+    if (error instanceof PendingChallenge) result = {verification_pending: true};
+    else if (error instanceof ErrorStatus) result = {status: error.status};
+    else result = {error: String(error.message || error)};
+    if (kind === 'browse' && job.step !== null) result.step = job.step;
   }
   job.finished = true;
   jobs.delete(job.id);
@@ -212,9 +223,9 @@ async function blockPrivateAddresses(job) {
   job.ruleIds = ids;
 }
 
-async function inject(tabId, func, args = []) {
+async function inject(tabId, func, args = [], world = 'ISOLATED') {
   try {
-    const [frame] = await chrome.scripting.executeScript({target: {tabId}, func, args});
+    const [frame] = await chrome.scripting.executeScript({target: {tabId}, func, args, world});
     return frame?.result ?? null;
   } catch (_) {
     // The tab is navigating, showing an error page or a document scripts cannot reach.
@@ -364,17 +375,23 @@ async function captureResponse(job, response) {
 }
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
-  if (source.sessionId || method !== 'Fetch.requestPaused') return;
+  if (source.sessionId) return;
   const job = jobForTab(source.tabId);
   if (!job?.debuggerAttached) return;
-  captureResponse(job, params).catch(error => { job.captureError = String(error.message || error); });
+  if (method === 'Fetch.requestPaused') {
+    captureResponse(job, params).catch(error => { job.captureError = String(error.message || error); });
+  } else if (job.kind === 'browse' && method.startsWith('Network.')) {
+    recordNetworkEvent(job, method, params);
+  }
 });
 
 chrome.debugger.onDetach.addListener(source => {
   const job = jobForTab(source.tabId);
   if (job) {
     job.debuggerAttached = false;
-    job.captureError = 'PDF response capture was detached; retry the fetch without opening DevTools in its tab.';
+    job.captureError = job.kind === 'browse'
+      ? 'The debugger was detached from the tab; retry without opening DevTools in it.'
+      : 'PDF response capture was detached; retry the fetch without opening DevTools in its tab.';
   }
 });
 
@@ -496,7 +513,8 @@ chrome.webRequest.onHeadersReceived.addListener(details => {
   if (!job) return;
   job.status = details.statusCode;
   job.contentType = details.responseHeaders?.find(header => header.name.toLowerCase() === 'content-type')?.value || null;
-  if (!job.pdfCaptureStarted && !job.pdfRetryUrl && isPdfContentType(job.contentType)
+  // A browse job reads files with fetch steps rather than by navigating to them.
+  if (job.kind === 'render' && !job.pdfCaptureStarted && !job.pdfRetryUrl && isPdfContentType(job.contentType)
       && !(details.statusCode >= 300 && details.statusCode < 400)) {
     job.pdfRetryUrl = details.url;
     // Suppress DOM capture and download/navigation errors until the render loop
@@ -505,6 +523,14 @@ chrome.webRequest.onHeadersReceived.addListener(details => {
     job.challenged = false;
   }
 }, {urls: ['<all_urls>'], types: ['main_frame']}, ['responseHeaders']);
+
+// Browse steps wait for the navigation they start, including same-document ones.
+for (const event of ['onCommitted', 'onHistoryStateUpdated', 'onReferenceFragmentUpdated']) {
+  chrome.webNavigation[event].addListener(details => {
+    const job = jobForTab(details.tabId);
+    if (job && details.frameId === 0) job.navigations++;
+  });
+}
 
 chrome.webNavigation.onErrorOccurred.addListener(details => {
   const job = jobForTab(details.tabId);
