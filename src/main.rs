@@ -293,9 +293,7 @@ async fn run_server(settings: &'static config::file::FileConfig) {
     info!("Browser relay disabled; set browser_relay.token to enable it.");
   } else {
     info!("Browser relay endpoint: ws://{addr}/browser-relay");
-    if !settings.browser_relay.browse_token.is_empty() {
-      info!("Browse endpoint (POST, bearer token): http://{addr}/browse");
-    }
+    info!("Browse endpoint (POST): http://{addr}/browse");
   }
   search::log_persisted_cooldowns().await;
   let usage_refresh = tokio::spawn(search::refresh_provider_usage());

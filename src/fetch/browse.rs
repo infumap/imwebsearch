@@ -5,8 +5,8 @@
 //! Browse jobs: a list of steps the relay extension runs in order in one tab,
 //! such as navigating, clicking, capturing the page's network responses,
 //! fetching from inside the page and evaluating script. Only callers trusted
-//! with the relay browser reach this: search plugins and the token-protected
-//! `/browse` endpoint. The actions are described in `extension/README.md`.
+//! with the relay browser reach this: search plugins and the `/browse`
+//! endpoint, which is bound like the server's other endpoints. The actions are described in `extension/README.md`.
 
 use reqwest::Url;
 use serde_json::Value;

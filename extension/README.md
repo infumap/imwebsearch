@@ -80,9 +80,9 @@ The token and pages travel over unencrypted `ws://`, so do not expose the port p
 Besides rendering one page, the server can send a browse job: up to 100 steps
 run in order in one new tab, which closes when they finish. Search plugins send
 them with `imwebsearch/browse` (see [PLUGINS.md](../PLUGINS.md)); other programs
-use `POST /browse` with `browser_relay.browse_token` (see the
-[README](../README.md)). Steps can evaluate script and send requests with the
-profile's cookies, which is why the HTTP endpoint needs its own token.
+use `POST /browse` (see the [README](../README.md)). Steps can evaluate script
+and send requests with the profile's cookies, which is one more reason to keep
+it signed out of everything.
 
 ```json
 {"steps": [

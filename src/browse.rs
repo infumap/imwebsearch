@@ -4,10 +4,11 @@
 
 //! `POST /browse`: run steps in one tab of the relay browser, for a program that drives a site through it.
 //!
-//! The steps can evaluate script and send requests from inside the user's browser profile, so unlike `/download`
-//! this endpoint needs a bearer token, `browser_relay.browse_token`; without one it is disabled.
+//! Like `/download` it is unauthenticated: it refuses cross-site requests and needs a JSON body, and is otherwise
+//! guarded by binding the server to a trusted interface. Unlike `/download`, the steps can evaluate script and send
+//! requests with the relay browser profile's cookies, so that profile should not be signed in to anything.
 //!
-//! Request: `{"steps": [...], "timeout_secs": 120}` as `application/json` with `Authorization: Bearer <token>`.
+//! Request: `{"steps": [...], "timeout_secs": 120}` as `application/json`.
 //! `timeout_secs` defaults to `browser_relay.timeout_secs`. Success: 200 with `{"url", "outputs", "responses"}`.
 //! Failure: a 4xx or 5xx status and `{"error", "reason", "step", "status"}`; see extension/README.md.
 
@@ -16,7 +17,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Body;
-use hyper::header::{ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderValue, ORIGIN};
+use hyper::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE, HeaderValue, ORIGIN};
 use hyper::{Method, Request, Response, StatusCode};
 use log::{info, warn};
 use serde::Deserialize;
@@ -42,14 +43,6 @@ where
   B: Body,
   B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-  let token = crate::config::file::current().map(|config| config.browser_relay.browse_token.as_str()).unwrap_or("");
-  if token.is_empty() {
-    return error(
-      StatusCode::NOT_FOUND,
-      "disabled",
-      "The browse endpoint is disabled; set browser_relay.browse_token.",
-    );
-  }
   let origin_allowed = match req.headers().get(ORIGIN) {
     Some(origin) => origin.to_str().is_ok_and(|origin| protocol::origin_is_allowed(Some(origin))),
     None => true,
@@ -62,15 +55,6 @@ where
     let mut result = error(StatusCode::METHOD_NOT_ALLOWED, "invalid_request", "Use POST.");
     result.headers_mut().insert(ALLOW, HeaderValue::from_static("POST"));
     return result;
-  }
-  let offered = req
-    .headers()
-    .get(AUTHORIZATION)
-    .and_then(|value| value.to_str().ok())
-    .and_then(|value| value.strip_prefix("Bearer "))
-    .unwrap_or("");
-  if !constant_time_eq(offered.trim().as_bytes(), token.as_bytes()) {
-    return error(StatusCode::UNAUTHORIZED, "unauthorized", "Send browser_relay.browse_token as a bearer token.");
   }
   let json_body = req
     .headers()
@@ -163,8 +147,4 @@ fn respond(status: StatusCode, body: &Value) -> Response<Full<Bytes>> {
     .header(CACHE_CONTROL, "no-store")
     .body(Full::new(Bytes::from(body.to_string())))
     .expect("Static response parts are valid")
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-  left.len() == right.len() && left.iter().zip(right).fold(0, |acc, (a, b)| acc | (a ^ b)) == 0
 }
