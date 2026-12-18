@@ -145,28 +145,13 @@ async function settleAfterNavigation(job, before) {
     if (job.navigations > before) break;
     await sleep(50);
   }
-  let started = null;
-  let changed = 0;
-  let signature = '';
+  const page = {};
   for (;;) {
     await sleep(100);
     checkBrowse(job);
     if (job.navError) throw new Error(`Navigation failed: ${job.navError}.`);
     if (job.download) throw new Error('The URL started a file download; read files with a fetch step instead.');
-    const probe = await inject(job.tabId, imwebsearchProbe);
-    if (!probe?.ready) {
-      started = null;
-      signature = '';
-      continue;
-    }
-    const now = Date.now();
-    started ??= now;
-    if (probe.signature !== signature) {
-      signature = probe.signature;
-      changed = now;
-    }
-    const settled = now - started >= 750 && now - changed >= 400;
-    if (!(settled && probe.meaningful || now - started >= 3000)) continue;
+    if (!await pageSettled(job, page)) continue;
     const type = await inject(job.tabId, () => document.contentType);
     if (type && /html/i.test(type)) {
       const check = await inject(job.tabId, imwebsearchCapture, [{limit: job.limit, dump: false}]);
@@ -174,7 +159,7 @@ async function settleAfterNavigation(job, before) {
       if (check.blocked?.kind === 'challenge') {
         await handleChallenge(job);
         // Settle again: completing the challenge navigates to the document.
-        started = null;
+        page.started = null;
         await sleep(900);
         continue;
       }

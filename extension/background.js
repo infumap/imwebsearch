@@ -400,6 +400,36 @@ chrome.debugger.onDetach.addListener(source => {
   }
 });
 
+async function pageSettled(job, page) {
+  const probe = await inject(job.tabId, imwebsearchProbe);
+  if (job.capturingPdf || job.finished) return false;
+  if (!probe?.ready) {
+    page.started = null;
+    return false;
+  }
+  const now = Date.now();
+  if (page.started == null) {
+    page.started = now;
+    page.nextCheck = now;
+  }
+  if (probe.signature !== page.signature) {
+    page.signature = probe.signature;
+    page.changed = now;
+  }
+  const elapsed = now - page.started;
+  if (elapsed < 750) return false;
+  if (elapsed >= 3000 || probe.meaningful && now - page.changed >= 400) return true;
+
+  // A challenge inside an iframe can leave the main document's text empty.
+  // Check for one while waiting for text, including frames added by scripts.
+  if (!job.challenged && now >= page.nextCheck) {
+    page.nextCheck = now + 500;
+    const check = await inject(job.tabId, imwebsearchCapture, [{checkOnly: true}]);
+    if (!job.capturingPdf && check?.blocked?.kind === 'challenge') await handleChallenge(job);
+  }
+  return false;
+}
+
 async function render(request, job) {
   const url = new URL(request.url);
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('Unsupported URL scheme.');
@@ -409,9 +439,7 @@ async function render(request, job) {
   if (isPdfUrl(url)) await capturePdfResponses(job);
   checkJob(job);
   await chrome.tabs.update(tab.id, {url: url.href});
-  let started = null;
-  let changed = 0;
-  let signature = '';
+  let page = {};
   for (;;) {
     await sleep(100);
     if (job.finished) return;
@@ -424,9 +452,7 @@ async function render(request, job) {
     if (job.pdfResult) return job.pdfResult;
     if (job.pdfRetryUrl && !job.pdfCaptureStarted) {
       await retryPdf(job);
-      started = null;
-      changed = 0;
-      signature = '';
+      page = {};
       continue;
     }
     if (job.capturingPdf) continue;
@@ -437,21 +463,7 @@ async function render(request, job) {
       else throw new Error('The URL started a file download rather than opening a document.');
     }
     if (job.navError) throw new Error(`Navigation failed: ${job.navError}.`);
-    const probe = await inject(tab.id, imwebsearchProbe);
-    if (job.capturingPdf) continue;
-    if (!probe?.ready) {
-      started = null;
-      signature = '';
-      continue;
-    }
-    const now = Date.now();
-    started ??= now;
-    if (probe.signature !== signature) {
-      signature = probe.signature;
-      changed = now;
-    }
-    const settled = now - started >= 750 && now - changed >= 400;
-    if (!(settled && probe.meaningful || now - started >= 3000)) continue;
+    if (!await pageSettled(job, page)) continue;
     const type = await inject(tab.id, () => document.contentType);
     if (job.capturingPdf) continue;
     if (type && !/html/i.test(type)) {
@@ -469,7 +481,7 @@ async function render(request, job) {
     if (snapshot.blocked?.kind === 'challenge') {
       await handleChallenge(job);
       // Settle again: completing the challenge navigates to the document.
-      started = null;
+      page.started = null;
       await sleep(900);
       continue;
     }
@@ -488,12 +500,7 @@ function clearChallenge(job) {
 }
 
 async function handleChallenge(job) {
-  // Give automatic checks one chance to clear. The next capture already
-  // waits for the page to settle again, so there is no extra timer.
-  if (!job.challenged) {
-    job.challenged = true;
-    return;
-  }
+  job.challenged = true;
   if (job.notificationId || job.finished || job.cancelled) return;
   const tab = await chrome.tabs.get(job.tabId);
   const url = new URL(tab.url);
