@@ -416,23 +416,35 @@ fn is_false(value: &bool) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn init_blocked_fetch_test() {
+  // Fetch state reads the server config before it can check the destination.
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("config.toml");
+  std::fs::write(&path, "").unwrap();
+  crate::config::file::initialize(Some(&path)).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
   use super::*;
 
   #[tokio::test]
   async fn blocks_loopback_fetch() {
+    init_blocked_fetch_test();
     let err = fetch_url("http://127.0.0.1/", 0).await.unwrap_err();
     assert!(err.to_string().contains("Blocked"), "{}", err);
   }
 
   #[tokio::test]
   async fn blocks_localhost_by_name() {
+    init_blocked_fetch_test();
     let err = fetch_url("http://localhost/", 0).await.unwrap_err();
     assert!(err.to_string().contains("Blocked"), "{}", err);
   }
 
   #[tokio::test]
   async fn blocks_link_local_metadata_host() {
+    init_blocked_fetch_test();
     let err = fetch_url("http://169.254.169.254/", 0).await.unwrap_err();
     assert!(err.to_string().contains("Blocked"), "{}", err);
   }

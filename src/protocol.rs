@@ -432,13 +432,13 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn tools_list_includes_web_search_and_fetch_page() {
+  async fn tools_list_includes_web_search_and_web_fetch() {
     let req = post_rpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
     let (status, body) = rpc_json(req).await;
     assert_eq!(status, StatusCode::OK);
     let names: Vec<&str> =
       body["result"]["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
-    assert_eq!(names, ["web_search", "fetch_page"]);
+    assert_eq!(names, ["web_search", "web_fetch"]);
     assert_eq!(body["result"]["tools"][0]["inputSchema"]["properties"]["query"]["type"], "string");
   }
 

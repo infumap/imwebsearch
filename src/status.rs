@@ -54,7 +54,7 @@ pub async fn handle_http<B>(req: &Request<B>) -> Response<Full<Bytes>> {
         StatusCode::OK,
         json!({
           "generated_at": Timestamp::now().as_second(),
-          "reference_request": { "num_results": search::DEFAULT_MAX_RESULTS },
+          "reference_request": { "num_results": search::MAX_RESULTS },
           "search_available": providers.iter().chain(&probe_providers).any(|provider| provider.available),
           "configuration_errors": errors,
           "providers": providers,

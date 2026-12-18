@@ -8,15 +8,13 @@ use serde_json::{Value, json};
 
 use crate::fetch::{self, DEFAULT_MAX_CHARS, MAX_CHARS_CAP};
 use crate::routing::{self, SearchTrace};
-use crate::search::{self, DEFAULT_MAX_RESULTS, MAX_RESULTS_CAP};
+use crate::search;
 
-/// Unknown arguments, including the former `numResults` and `kind`, are ignored.
+/// Ignore extra arguments so clients with a cached schema cannot change the search limit.
 #[derive(Deserialize)]
 struct WebSearchArguments {
   query: Option<String>,
   text: Option<String>,
-  #[serde(rename = "maxResults")]
-  max_results: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -64,12 +62,6 @@ fn tool_definition(tool: WebTool) -> Value {
           "query": {
             "type": "string",
             "description": "Focused web search query."
-          },
-          "maxResults": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": MAX_RESULTS_CAP,
-            "description": format!("Maximum number of search results to return (default: {DEFAULT_MAX_RESULTS}).")
           }
         },
         "required": ["query"],
@@ -145,10 +137,8 @@ async fn call_web_search(arguments: Value) -> Value {
   if query.trim().is_empty() {
     return tool_result(tool_error_json("web_search tool argument 'query' is required."), true);
   }
-  let num_results =
-    arguments.max_results.unwrap_or(DEFAULT_MAX_RESULTS as i64).clamp(1, MAX_RESULTS_CAP as i64) as usize;
   let mut trace = SearchTrace::default();
-  let response = search::search_web_json(&query, num_results, &mut trace).await;
+  let response = search::search_web_json(&query, &mut trace).await;
   routing::record(query.trim(), &trace, None);
   match response {
     Ok(response) => tool_result(response, false),
@@ -202,6 +192,19 @@ async fn call_fetch_page(arguments: Value) -> Value {
 mod tests {
   use super::*;
 
+  #[test]
+  fn web_search_only_advertises_query_and_ignores_client_limits() {
+    let tool = tool_definition(WebTool::Search);
+    let properties = tool["inputSchema"]["properties"].as_object().unwrap();
+    assert_eq!(properties.len(), 1);
+    assert_eq!(properties["query"]["type"], "string");
+    assert_eq!(search::MAX_RESULTS, 10);
+    for limit in [json!(5), json!(100), json!("ignored")] {
+      let args: WebSearchArguments = serde_json::from_value(json!({"query":"example","maxResults":limit})).unwrap();
+      assert_eq!(args.query.as_deref(), Some("example"));
+    }
+  }
+
   #[tokio::test]
   async fn web_search_requires_query() {
     let result = call_tool("web_search", json!({})).await;
@@ -211,8 +214,8 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn fetch_page_requires_url() {
-    let result = call_tool("fetch_page", json!({})).await;
+  async fn web_fetch_requires_url() {
+    let result = call_tool("web_fetch", json!({})).await;
     assert_eq!(result["isError"], true);
     let text = result["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("url"), "{text}");
@@ -227,8 +230,9 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn fetch_page_blocks_loopback() {
-    let result = call_tool("fetch_page", json!({ "url": "http://127.0.0.1/" })).await;
+  async fn web_fetch_blocks_loopback() {
+    fetch::init_blocked_fetch_test();
+    let result = call_tool("web_fetch", json!({ "url": "http://127.0.0.1/" })).await;
     assert_eq!(result["isError"], true);
     let text = result["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("Blocked"), "{text}");

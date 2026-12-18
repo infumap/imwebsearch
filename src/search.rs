@@ -43,8 +43,7 @@ use crate::providers::{SearchProvider, SearchRequest};
 use crate::router::{Backend, ProviderStatus, SearchLimits, SearchRouter};
 use crate::routing::{self, PoolSelection, ProviderPool, SearchTrace};
 
-pub const DEFAULT_MAX_RESULTS: usize = 5;
-pub const MAX_RESULTS_CAP: usize = 30;
+pub const MAX_RESULTS: usize = 10;
 
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 // The general pool is bounded to 30 seconds by the router. Fallback retrieval
@@ -291,7 +290,7 @@ pub fn initialize_providers() -> InfuResult<()> {
 
 pub async fn provider_status() -> InfuResult<Vec<ProviderStatus>> {
   let config = config::search_config().map_err(str::to_owned)?;
-  let request = SearchRequest { query: "status", max_results: DEFAULT_MAX_RESULTS };
+  let request = SearchRequest { query: "status", max_results: MAX_RESULTS };
   let mut providers = configured_router()?.status(&request).await;
   if config.purili_max_requests_per_minute == 0 {
     providers.push(ProviderStatus::unconfigured(
@@ -369,7 +368,7 @@ fn provider_tier(config: &config::SearchConfig, name: &str) -> Option<u32> {
 
 /// Fallback sources, reported separately from the general pool.
 pub async fn probe_provider_status() -> InfuResult<Vec<ProviderStatus>> {
-  let request = SearchRequest { query: "status", max_results: DEFAULT_MAX_RESULTS };
+  let request = SearchRequest { query: "status", max_results: MAX_RESULTS };
   let mut statuses = Vec::new();
   for pool in configured_pools()?.iter().filter(|pool| pool.selection == PoolSelection::Fallback) {
     statuses.extend(pool.router.status(&request).await);
@@ -507,13 +506,13 @@ struct CompactSearchResult<'a> {
 }
 
 /// Search with the configured provider and return compact JSON for the model.
-pub async fn search_web_json(query: &str, max_results: usize, trace: &mut SearchTrace) -> InfuResult<String> {
+pub async fn search_web_json(query: &str, trace: &mut SearchTrace) -> InfuResult<String> {
   let query = query.trim();
   if query.is_empty() {
     return Err("search query cannot be empty".into());
   }
   let started = Instant::now();
-  let response = search(query, max_results, trace).await.and_then(|(results, source)| {
+  let response = search(query, trace).await.and_then(|(results, source)| {
     let response = compact_web_search_json(query, source.clone(), &results)?;
     log::info!(
       "[search {}] Search completed: sources={:?}, providers={:?}, attempts=[{}], results={}, elapsed_ms={}, fallback_sources_used={}, query={query:?}",
@@ -550,11 +549,7 @@ pub fn compact_web_search_json(query: &str, source: Source, results: &[SearchRes
 
 /// Try general web providers first. Only when they produce no results, retrieve
 /// the top three results from each enabled fallback source in parallel.
-pub async fn search(
-  query: &str,
-  max_results: usize,
-  trace: &mut SearchTrace,
-) -> InfuResult<(Vec<SearchResult>, Source)> {
+pub async fn search(query: &str, trace: &mut SearchTrace) -> InfuResult<(Vec<SearchResult>, Source)> {
   let query = query.trim();
   if query.is_empty() {
     return Err("search query cannot be empty".into());
@@ -562,8 +557,8 @@ pub async fn search(
   let deadline = Instant::now() + SEARCH_TIMEOUT;
   trace.id = NEXT_SEARCH_ID.fetch_add(1, Ordering::Relaxed);
   let search_id = trace.id;
-  debug!("[search {search_id}] Search started: max_results={max_results}, query={query:?}");
-  let request = SearchRequest { query, max_results: max_results.clamp(1, MAX_RESULTS_CAP) };
+  debug!("[search {search_id}] Search started: max_results={MAX_RESULTS}, query={query:?}");
+  let request = SearchRequest { query, max_results: MAX_RESULTS };
   let pools = configured_pools()?;
   let general_pool = pools
     .iter()
@@ -621,9 +616,7 @@ pub async fn search(
     }
   }
   if completed {
-    // Fallback always returns up to three per source, independent of the
-    // general-web result count selected for chat or deep research.
-    Ok(merge_source_results(sets, sources.len() * FALLBACK_RESULTS_PER_POOL, true))
+    Ok(merge_source_results(sets, MAX_RESULTS, true))
   } else {
     Err(general_error.expect("no search completed").to_string().into())
   }
@@ -645,13 +638,17 @@ mod tests {
   use super::*;
 
   #[test]
-  fn only_judged_wikipedia_results_carry_the_note() {
-    let shape =
-      |source| serde_json::from_str::<serde_json::Value>(&compact_web_search_json("q", source, &[]).unwrap()).unwrap();
-    assert_eq!(shape(Source::Web), serde_json::json!({ "query": "q", "results": [] }));
-    assert_eq!(shape(Source::Wikipedia)["note"], WIKIPEDIA_NOTE);
-    let last_resort = shape(Source::WikipediaLastResort);
-    assert_eq!(last_resort["source"], "wikipedia");
-    assert!(last_resort.get("note").is_none());
+  fn compact_search_reports_pools_and_only_warns_for_fallbacks() {
+    let shape = |pool, fallback_sources_used| {
+      let source = Source { pools: vec![pool], providers: vec!["internal"], fallback_sources_used };
+      serde_json::from_str::<serde_json::Value>(&compact_web_search_json("q", source, &[]).unwrap()).unwrap()
+    };
+    assert_eq!(shape("web", false), serde_json::json!({"query":"q","sources":["web"],"results":[]}));
+    assert_eq!(
+      shape("wikipedia", true),
+      serde_json::json!({
+        "query":"q","sources":["wikipedia"],"note":FALLBACK_NOTE,"results":[]
+      })
+    );
   }
 }

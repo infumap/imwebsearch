@@ -72,6 +72,9 @@ MCP endpoints:
 - Web search: `http://127.0.0.1:8791/mcp/search`
 - Web fetch: `http://127.0.0.1:8791/mcp/fetch`
 
+The `web_search` tool takes a `query` and returns up to 10 results. IMWebSearch ignores any
+`maxResults` value sent by a client.
+
 Download endpoint, for programs that store documents rather than read them (Infumap's `web_download_url`):
 
 - `POST http://127.0.0.1:8791/download` with `{"url": "https://…"}` as `application/json`. Returns the page's whole text as the body (Markdown for HTML and PDF), its type in `Content-Type` and the URL it was read from, after redirects, in `X-Final-Url`. Errors return a 4xx or 5xx status and `{"error": "…"}`.

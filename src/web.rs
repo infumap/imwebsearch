@@ -26,7 +26,6 @@ use crate::providers::SearchResult;
 use crate::routing::{self, SearchTrace};
 use crate::{protocol, search, tools};
 
-const PAGE_RESULTS: usize = 10;
 const MAX_QUERY_BYTES: usize = 4_096;
 // A form can percent-encode every query byte, plus the leading `q=`.
 const MAX_SEARCH_BODY_BYTES: usize = MAX_QUERY_BYTES * 3 + 2;
@@ -144,7 +143,7 @@ async fn browser_search(query: &str) -> BrowserSearchResult {
       let owned_query = query.to_owned();
       let pending = async move {
         let mut trace = SearchTrace::default();
-        let result = search::search(&owned_query, PAGE_RESULTS, &mut trace).await;
+        let result = search::search(&owned_query, &mut trace).await;
         routing::record(&owned_query, &trace, None);
         result.map_err(|error| error.to_string())
       }
@@ -181,7 +180,8 @@ async fn search_page(query: &str) -> Response<Full<Bytes>> {
       return response(StatusCode::SERVICE_UNAVAILABLE, HTML, page(query, content, StatusCode::SERVICE_UNAVAILABLE));
     }
   };
-  let results: Vec<_> = results.into_iter().filter(|result| public_link(&result.url)).take(PAGE_RESULTS).collect();
+  let results: Vec<_> =
+    results.into_iter().filter(|result| public_link(&result.url)).take(search::MAX_RESULTS).collect();
   let mut content = format!(
     "<div class=results-meta><h1>Search results</h1><span>{} results, {:.2}s",
     results.len(),
