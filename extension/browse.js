@@ -175,7 +175,7 @@ async function settleAfterNavigation(job, before) {
       if (check.blocked?.kind === 'challenge') {
         job.challenged = true;
         challengeSince ??= now;
-        if (!job.notified && now - challengeSince >= AUTO_SOLVE_MS) {
+        if (!job.notificationId && now - challengeSince >= AUTO_SOLVE_MS) {
           const tab = await chrome.tabs.get(job.tabId);
           await askUser(job, new URL(tab.url), tab.windowId);
         }
@@ -184,9 +184,9 @@ async function settleAfterNavigation(job, before) {
         await sleep(900);
         continue;
       }
-      job.challenged = false;
       if (check.blocked) throw new Error(check.blocked.message);
     }
+    clearChallenge(job);
     if (job.status >= 400) throw new ErrorStatus(job.status);
     return;
   }

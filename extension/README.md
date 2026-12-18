@@ -64,8 +64,10 @@ The token and pages travel over unencrypted `ws://`, so do not expose the port p
   it. The extension waits for the text to settle, then captures it with the same
   script the headless browser uses (`capture.js`). It then closes the tab and
   returns you to the tab you were on.
-- If a challenge persists for eight seconds, its tab and window are brought to
-  the front again and a notification appears.
+- If a challenge persists for eight seconds, the relay brings its tab and window
+  to the front again and shows a notification. Complete verification in the tab
+  to continue. **Click the notification to stop that fetch or browse job** and
+  close its tab. Dismissing the notification leaves the job running.
 - While a browser is connected, the larger of `browser_relay.timeout_secs` (default
   55) and `fetch.timeout_secs` bounds each fetch. Keep it below the MCP client's
   timeout (Infumap defaults to 60).

@@ -50,7 +50,7 @@ async function setStatus(state, detail = '') {
 }
 
 function updateBadge(state) {
-  const waiting = [...jobs.values()].some(job => job.notified);
+  const waiting = [...jobs.values()].some(job => job.notificationId);
   const [text, color] = waiting ? ['?', '#d97706']
     : state === 'connected' || state === 'disabled' ? ['', '#000000'] : ['!', '#dc2626'];
   chrome.action.setBadgeText({text});
@@ -153,7 +153,8 @@ function handle(message) {
 }
 
 async function runJob(request, kind) {
-  const job = {id: request.id, kind, tabId: null, previousTabId: null, tabClosed: false, ruleIds: [], cancelled: false, challenged: false, notified: false,
+  const job = {id: request.id, kind, tabId: null, previousTabId: null, tabClosed: false, ruleIds: [], cancelled: false,
+    challenged: false, notificationId: null,
     mainFrames: new Set(), status: null, contentType: null, navError: null, download: null,
     socket, finished: false, debuggerAttached: false, mainFrameId: null, capturingPdf: false, pdfResult: null,
     pdfCaptureStarted: false, pdfRetryUrl: null, pdfRetryStartedAt: null,
@@ -169,18 +170,24 @@ async function runJob(request, kind) {
     if (error instanceof PendingChallenge) result = {verification_pending: true};
     else if (error instanceof ErrorStatus) result = {status: error.status};
     else result = {error: String(error.message || error)};
-    if (kind === 'browse' && job.step !== null) result.step = job.step;
   }
+  await finishJob(job, result);
+}
+
+// A notification click can finish the job while the page is still being probed.
+// Unlike a server cancellation, it needs to send a result to release the caller.
+async function finishJob(job, result) {
+  if (job.finished) return;
   job.finished = true;
   jobs.delete(job.id);
+  clearChallenge(job);
+  if (job.kind === 'browse' && job.step !== null) result.step = job.step;
   if (job.debuggerAttached) await chrome.debugger.detach({tabId: job.tabId}).catch(() => {});
   if (job.ruleIds.length) {
     await chrome.declarativeNetRequest.updateSessionRules({removeRuleIds: job.ruleIds}).catch(() => {});
   }
   // A pending challenge stays open so the user can still complete it.
   if (job.tabId !== null && !result.verification_pending) await closeTab(job);
-  chrome.notifications.clear(`job-${job.id}`);
-  updateBadge(socket?.readyState === WebSocket.OPEN ? 'connected' : 'disconnected');
   if (!job.cancelled && socket === job.socket && job.socket.readyState === WebSocket.OPEN) {
     job.socket.send(JSON.stringify({type: 'result', id: job.id, ...result}));
   }
@@ -353,7 +360,7 @@ async function captureResponse(job, response) {
     return;
   }
   job.capturingPdf = true;
-  job.challenged = false;
+  clearChallenge(job);
   const result = {url: response.request.url, content_type: 'application/pdf', pdf: true,
     etag: header('etag'), last_modified: header('last-modified')};
   let reply;
@@ -410,6 +417,7 @@ async function render(request, job) {
   let challengeSince = null;
   for (;;) {
     await sleep(100);
+    if (job.finished) return;
     if (job.tabClosed) throw new Error('The user closed the tab.');
     if (Date.now() >= job.deadline || job.cancelled) {
       if (job.challenged) return {verification_pending: true};
@@ -451,6 +459,7 @@ async function render(request, job) {
     const type = await inject(tab.id, () => document.contentType);
     if (job.capturingPdf) continue;
     if (type && !/html/i.test(type)) {
+      clearChallenge(job);
       const text = await inject(tab.id, readText);
       if (job.capturingPdf) continue;
       if (!text) continue;
@@ -464,31 +473,42 @@ async function render(request, job) {
     if (snapshot.blocked?.kind === 'challenge') {
       job.challenged = true;
       challengeSince ??= now;
-      if (!job.notified && now - challengeSince >= AUTO_SOLVE_MS) await askUser(job, url, tab.windowId);
+      if (!job.notificationId && now - challengeSince >= AUTO_SOLVE_MS) await askUser(job, url, tab.windowId);
       // Settle again: completing the challenge navigates to the document.
       started = null;
       await sleep(900);
       continue;
     }
-    job.challenged = false;
     if (job.status >= 400) return {status: job.status};
     if (snapshot.blocked) return {error: snapshot.blocked.message};
     return {url: snapshot.url, content_type: type || 'text/html', body: snapshot.html, raw: snapshot.raw};
   }
 }
 
+function clearChallenge(job) {
+  job.challenged = false;
+  if (!job.notificationId) return;
+  chrome.notifications.clear(job.notificationId);
+  job.notificationId = null;
+  updateBadge(socket?.readyState === WebSocket.OPEN ? 'connected' : 'disconnected');
+}
+
 async function askUser(job, url, windowId) {
-  job.notified = true;
-  send({type: 'waiting', id: job.id});
-  updateBadge('connected');
+  if (job.finished) return;
   // The user may have moved away from the job's tab while it loaded.
   await chrome.tabs.update(job.tabId, {active: true}).catch(() => {});
   await chrome.windows.update(windowId, {focused: true}).catch(() => {});
-  chrome.notifications.create(`job-${job.id}`, {
+  if (!job.challenged || job.finished || job.cancelled) return;
+  // A browse job can hit more than one challenge. A late click must only
+  // apply to the challenge that displayed the notification.
+  job.notificationId = crypto.randomUUID();
+  send({type: 'waiting', id: job.id});
+  updateBadge('connected');
+  chrome.notifications.create(job.notificationId, {
     type: 'basic',
     iconUrl: 'icon.png',
-    title: 'Verification needed',
-    message: `${url.host} wants you to confirm you are human. Click to open the page.`,
+    title: job.kind === 'browse' ? 'Click to stop this browse job' : 'Click to stop this fetch',
+    message: `${url.host} may require verification. To continue, complete it in the browser tab.`,
     requireInteraction: true,
   });
 }
@@ -520,7 +540,7 @@ chrome.webRequest.onHeadersReceived.addListener(details => {
     // Suppress DOM capture and download/navigation errors until the render loop
     // can restart this navigation with PDF response interception enabled.
     job.capturingPdf = true;
-    job.challenged = false;
+    clearChallenge(job);
   }
 }, {urls: ['<all_urls>'], types: ['main_frame']}, ['responseHeaders']);
 
@@ -547,14 +567,9 @@ chrome.downloads.onCreated.addListener(item => {
   }
 });
 
-chrome.notifications.onClicked.addListener(async id => {
-  const job = jobs.get(Number(id.replace('job-', '')));
-  if (!job?.tabId) return;
-  const tab = await chrome.tabs.get(job.tabId).catch(() => null);
-  if (!tab) return;
-  await chrome.windows.update(tab.windowId, {focused: true});
-  await chrome.tabs.update(tab.id, {active: true});
-  chrome.notifications.clear(id);
+chrome.notifications.onClicked.addListener(id => {
+  const job = [...jobs.values()].find(job => job.notificationId === id);
+  if (job) finishJob(job, {error: 'The user stopped the job during browser verification.'});
 });
 
 chrome.storage.onChanged.addListener(async (changes, area) => {
