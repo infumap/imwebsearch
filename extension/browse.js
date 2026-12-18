@@ -3,7 +3,7 @@
 // See LICENSE.txt for the full license text.
 
 // Browse jobs: a list of steps run in order in one relay tab. Loaded by
-// background.js, whose helpers (openTab, inject, askUser, ...) it uses. The
+// background.js, whose helpers (openTab, inject, handleChallenge, ...) it uses. The
 // server validates the steps' shape; see the extension README for each action.
 
 // Raised when the deadline passes while a verification challenge is showing.
@@ -148,7 +148,6 @@ async function settleAfterNavigation(job, before) {
   let started = null;
   let changed = 0;
   let signature = '';
-  let challengeSince = null;
   for (;;) {
     await sleep(100);
     checkBrowse(job);
@@ -173,12 +172,7 @@ async function settleAfterNavigation(job, before) {
       const check = await inject(job.tabId, imwebsearchCapture, [{limit: job.limit, dump: false}]);
       if (!check) continue;
       if (check.blocked?.kind === 'challenge') {
-        job.challenged = true;
-        challengeSince ??= now;
-        if (!job.notificationId && now - challengeSince >= AUTO_SOLVE_MS) {
-          const tab = await chrome.tabs.get(job.tabId);
-          await askUser(job, new URL(tab.url), tab.windowId);
-        }
+        await handleChallenge(job);
         // Settle again: completing the challenge navigates to the document.
         started = null;
         await sleep(900);

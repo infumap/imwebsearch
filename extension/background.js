@@ -19,8 +19,6 @@ const PING_MS = 20000;
 // A refused attempt costs little, and the gap after a server restart is what the user notices.
 // It also stays under the service worker's 30-second idle limit, so retries do not stop for the alarm.
 const MAX_RETRY_MS = 4000;
-// Non-interactive challenges usually clear within a few seconds in a real browser.
-const AUTO_SOLVE_MS = 8000;
 const RESOURCE_TYPES = ['main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font', 'object',
   'xmlhttprequest', 'ping', 'csp_report', 'media', 'websocket', 'webtransport', 'webbundle', 'other'];
 // Defense in depth: the server checks the requested and final URLs, but
@@ -414,7 +412,6 @@ async function render(request, job) {
   let started = null;
   let changed = 0;
   let signature = '';
-  let challengeSince = null;
   for (;;) {
     await sleep(100);
     if (job.finished) return;
@@ -430,7 +427,6 @@ async function render(request, job) {
       started = null;
       changed = 0;
       signature = '';
-      challengeSince = null;
       continue;
     }
     if (job.capturingPdf) continue;
@@ -471,9 +467,7 @@ async function render(request, job) {
     if (!snapshot) continue;
     if (snapshot.oversized) throw new Error('Rendered document exceeds its byte or complexity limit.');
     if (snapshot.blocked?.kind === 'challenge') {
-      job.challenged = true;
-      challengeSince ??= now;
-      if (!job.notificationId && now - challengeSince >= AUTO_SOLVE_MS) await askUser(job, url, tab.windowId);
+      await handleChallenge(job);
       // Settle again: completing the challenge navigates to the document.
       started = null;
       await sleep(900);
@@ -493,11 +487,19 @@ function clearChallenge(job) {
   updateBadge(socket?.readyState === WebSocket.OPEN ? 'connected' : 'disconnected');
 }
 
-async function askUser(job, url, windowId) {
-  if (job.finished) return;
+async function handleChallenge(job) {
+  // Give automatic checks one chance to clear. The next capture already
+  // waits for the page to settle again, so there is no extra timer.
+  if (!job.challenged) {
+    job.challenged = true;
+    return;
+  }
+  if (job.notificationId || job.finished || job.cancelled) return;
+  const tab = await chrome.tabs.get(job.tabId);
+  const url = new URL(tab.url);
   // The user may have moved away from the job's tab while it loaded.
   await chrome.tabs.update(job.tabId, {active: true}).catch(() => {});
-  await chrome.windows.update(windowId, {focused: true}).catch(() => {});
+  await chrome.windows.update(tab.windowId, {focused: true}).catch(() => {});
   if (!job.challenged || job.finished || job.cancelled) return;
   // A browse job can hit more than one challenge. A late click must only
   // apply to the challenge that displayed the notification.
