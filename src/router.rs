@@ -319,12 +319,6 @@ struct Candidate {
   forced: bool,
 }
 
-enum Availability {
-  Ready,
-  Paused(&'static str),
-  Blocked(&'static str),
-}
-
 impl Candidate {
   fn pressure(&self) -> f64 {
     self.usage.consumed_units as f64 / self.target.daily_units
@@ -694,23 +688,17 @@ impl SearchRouter {
     for (index, slot) in self.providers.iter().enumerate() {
       // Check attempted providers too: an empty result or a request-specific
       // failure must not open the next tier while this provider is still ready.
+      // A provider that cannot take a request, for whatever reason, never holds
+      // its tier: the search would otherwise skip every later tier.
       let tier = slot.tier.unwrap_or(1);
-      match slot.availability().await {
-        Availability::Ready => (),
-        Availability::Paused(reason) => {
-          reasons[index] = Some(reason.to_owned());
-          continue;
-        }
-        Availability::Blocked(reason) => {
-          active_tier = Some(active_tier.map_or(tier, |current: u32| current.min(tier)));
-          reasons[index] = Some(reason.to_owned());
-          continue;
-        }
+      if let Some(reason) = slot.unavailable_reason().await {
+        reasons[index] = Some(reason.to_owned());
+        continue;
       }
       let recent = usage.remove(slot.backend.provider().name()).unwrap_or_default();
       match slot.candidate(index, request, recent).await {
         Ok(Some(candidate)) => {
-          active_tier = Some(active_tier.map_or(tier, |current| current.min(tier)));
+          active_tier = Some(active_tier.map_or(tier, |current: u32| current.min(tier)));
           if !attempted[index] {
             candidates.push(candidate);
           }
@@ -725,7 +713,7 @@ impl SearchRouter {
           }
           attempted[index] = true;
           reasons[index] = Some(error.to_string());
-          if !matches!(slot.availability().await, Availability::Paused(_)) {
+          if slot.unavailable_reason().await.is_none() {
             active_tier = Some(active_tier.map_or(tier, |current| current.min(tier)));
           }
         }
@@ -885,30 +873,18 @@ impl ProviderSlot {
     status
   }
 
-  async fn availability(&self) -> Availability {
-    // Paused, not Blocked: a paused provider must not hold its tier open.
+  /// Why this provider cannot take a request now, or None if it can.
+  async fn unavailable_reason(&self) -> Option<&'static str> {
     if self.paused.load(Ordering::Relaxed) {
-      return Availability::Paused("paused from the status page");
+      return Some("paused from the status page");
     }
     match self.cooldown.snapshot().await {
-      Ok(quota) if quota.persistence_error.is_some() => {
-        return Availability::Blocked("provider cooldown ledger is unavailable");
-      }
-      Ok(quota) if !quota.available() => return Availability::Paused("provider quota is cooling down"),
-      Err(_) => return Availability::Blocked("provider cooldown ledger is unavailable"),
+      Ok(quota) if quota.persistence_error.is_some() => return Some("provider cooldown ledger is unavailable"),
+      Ok(quota) if !quota.available() => return Some("provider quota is cooling down"),
+      Err(_) => return Some("provider cooldown ledger is unavailable"),
       Ok(_) => (),
     }
-    let mut health = self.health.lock().await;
-    match self.unavailable(&mut health) {
-      None => Availability::Ready,
-      Some(reason) => {
-        let now = Instant::now();
-        let paused = health.cooldown_until.is_some_and(|until| until > now)
-          || health.quota_reset.is_some_and(|reset| reset > Timestamp::now().as_second())
-          || self.rate_limit.as_ref().is_some_and(|limit| limit.next_start(&health, now) > now);
-        if paused { Availability::Paused(reason) } else { Availability::Blocked(reason) }
-      }
-    }
+    self.unavailable(&mut *self.health.lock().await)
   }
 
   /// On success, also reports whether this request was the recovery probe that
@@ -1273,4 +1249,114 @@ fn milliseconds_until(at_ms: i64) -> Duration {
 
 fn internal(message: &str) -> ProviderError {
   ProviderError::new(ProviderErrorKind::Internal, message)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  use futures_util::future::BoxFuture;
+
+  use crate::providers::SearchResponse;
+
+  #[derive(Clone, Copy)]
+  enum Reply {
+    Results,
+    Empty,
+    InvalidCredentials,
+    Hang,
+  }
+
+  struct Fake {
+    name: &'static str,
+    max_concurrent: Option<NonZeroU32>,
+    reply: Reply,
+  }
+
+  impl SearchProvider for Fake {
+    fn name(&self) -> &'static str {
+      self.name
+    }
+
+    fn max_concurrent_requests(&self) -> Option<NonZeroU32> {
+      self.max_concurrent
+    }
+
+    fn estimate_cost(&self, _: &SearchRequest<'_>) -> ProviderResult<RequestCost> {
+      Ok(RequestCost::Unmetered)
+    }
+
+    fn search<'a>(&'a self, _: SearchRequest<'a>) -> BoxFuture<'a, ProviderResult<SearchResponse>> {
+      Box::pin(async move {
+        let results = match self.reply {
+          Reply::Results => vec![SearchResult {
+            title: self.name.to_owned(),
+            url: "https://example.com/".to_owned(),
+            snippet: String::new(),
+            metadata: None,
+          }],
+          Reply::Empty => Vec::new(),
+          Reply::InvalidCredentials => {
+            return Err(ProviderError::new(ProviderErrorKind::InvalidCredentials, "Rejected."));
+          }
+          Reply::Hang => std::future::pending().await,
+        };
+        Ok(SearchResponse { results, reported_cost_usd_micros: None })
+      })
+    }
+  }
+
+  /// One provider per entry, named and tiered in order from tier 1.
+  fn router(directory: &Path, providers: &[(&'static str, Option<u32>, Reply)]) -> SearchRouter {
+    let backends = (1..)
+      .zip(providers)
+      .map(|(tier, &(name, max_concurrent, reply))| {
+        let provider = Fake { name, max_concurrent: max_concurrent.and_then(NonZeroU32::new), reply };
+        let backend =
+          Backend::Unmetered { provider: Box::new(provider), requests_per_minute: None, routing_requests_per_day: 100 };
+        (Some(tier), backend)
+      })
+      .collect();
+    SearchRouter::new(backends, directory, AllocationStore::open(directory).unwrap()).unwrap()
+  }
+
+  async fn search(router: &SearchRouter) -> ProviderResult<Option<&'static str>> {
+    let limits = SearchLimits::new(1, Instant::now() + Duration::from_secs(5), router.providers.len());
+    let request = SearchRequest { query: "rust", max_results: 5 };
+    router.search_with_provider(request, &limits).await.map(|(_, provider)| provider)
+  }
+
+  #[tokio::test]
+  async fn busy_provider_opens_the_next_tier() {
+    let directory = tempfile::tempdir().unwrap();
+    let router = router(directory.path(), &[("busy", Some(1), Reply::Hang), ("next", None, Reply::Results)]);
+    let first = search(&router);
+    let second = async {
+      while router.providers[0].health.lock().await.in_flight == 0 {
+        tokio::task::yield_now().await;
+      }
+      search(&router).await
+    };
+    tokio::select! {
+      _ = first => panic!("the first search should still be running"),
+      result = second => assert_eq!(result.unwrap(), Some("next")),
+    }
+  }
+
+  #[tokio::test]
+  async fn disabled_provider_opens_the_next_tier() {
+    let directory = tempfile::tempdir().unwrap();
+    let router = router(directory.path(), &[("bad", None, Reply::InvalidCredentials), ("next", None, Reply::Results)]);
+    for _ in 0..2 {
+      assert_eq!(search(&router).await.unwrap(), Some("next"));
+    }
+  }
+
+  /// Spending scarcer tiers on a query with no matches is deliberately avoided.
+  #[tokio::test]
+  async fn empty_results_do_not_open_the_next_tier() {
+    let directory = tempfile::tempdir().unwrap();
+    let router = router(directory.path(), &[("empty", None, Reply::Empty), ("next", None, Reply::Results)]);
+    assert_eq!(search(&router).await.unwrap(), None);
+  }
 }
